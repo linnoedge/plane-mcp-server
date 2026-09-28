@@ -21,6 +21,18 @@ from pydantic import Field
 from plane_mcp.client import get_plane_cache_scope, get_plane_client_context
 from plane_mcp.work_item_cache import WorkItemCache, sync_work_items
 
+_DEFAULT_WORK_ITEM_FIELDS = (
+    "id,name,sequence_id,priority,project,state,assignees,labels,type_id,parent,"
+    "created_at,updated_at,start_date,target_date,completed_at"
+)
+
+
+def _validate_page(value: int | None, name: str, default: int) -> int:
+    value = default if value is None else value
+    if isinstance(value, bool) or not 1 <= value <= 100:
+        raise ValueError(f"{name} must be between 1 and 100")
+    return value
+
 
 def _resolve_description_html(description_html: str | None, description_stripped: str | None) -> str | None:
     """Resolve the description_html to persist.
@@ -240,28 +252,6 @@ def _item_value(item: dict[str, Any], field: str) -> Any:
     return value
 
 
-def _fetch_project_work_items(
-    client: Any,
-    workspace_slug: str,
-    project_id: str,
-    order_by: str | None = None,
-    expand: str | None = None,
-    fields: str | None = None,
-) -> list[dict[str, Any]]:
-    params = WorkItemQueryParams(order_by=order_by, per_page=100, expand=expand, fields=fields)
-    results = []
-    while True:
-        response = client.work_items._get(
-            f"{workspace_slug}/projects/{project_id}/work-items",
-            params=params.model_dump(exclude_none=True),
-        )
-        results.extend(response.get("results") or [])
-        if not response.get("next_page_results") or not response.get("next_cursor"):
-            break
-        params.cursor = response.get("next_cursor")
-    return results
-
-
 def _count_items(items: list[dict[str, Any]], group_by: str | None, sub_group_by: str | None) -> dict[str, Any]:
     if group_by is None:
         return {
@@ -300,10 +290,10 @@ def register_work_item_tools(mcp: FastMCP) -> None:
     def list_work_items(
         project_id: str | None = None,
         order_by: str | None = None,
-        per_page: int | None = None,
+        per_page: Annotated[int | None, Field(ge=1, le=100)] = 50,
         cursor: str | None = None,
         expand: str | None = None,
-        fields: str | None = None,
+        fields: str | None = _DEFAULT_WORK_ITEM_FIELDS,
         external_id: str | None = None,
         external_source: str | None = None,
     ) -> dict[str, Any]:
@@ -316,16 +306,27 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         PQL or filters. For priority/state/assignee/label filtering, prefer
         filter_work_items, which uses a shared incremental cache.
 
-        Prefer project_id whenever possible. Omit project_id only for workspace-wide
-        browsing, which can be large. Always keep per_page <= 100 and use fields to
-        avoid oversized responses.
+        Prefer project_id. Omitting it tries a workspace-wide endpoint that is not
+        present in public CE v1.3.1/v1.4.2 and may return 404; no automatic cross-project
+        scan is performed. Where supported, project in the default fields allows
+        follow-up detail/update calls. The default per_page is 50 (including JSON
+        null), and the default sparse fields are id,name,sequence_id,
+        priority,project,state,assignees,labels,type_id,parent,created_at,updated_at,
+        start_date,target_date,completed_at. Pass fields explicitly as null or an
+        empty string to opt into the server's full payload; otherwise fields are
+        sent server-side. per_page must be 1-100. Filtering is not performed here;
+        use filter_work_items for cache-backed client-side filtering.
 
         Args:
-            project_id: UUID of the project. Omit only for workspace-wide browsing.
+            project_id: UUID of the project; supply it on CE. Omit only if your
+                edition supports a workspace-wide work-item collection.
             order_by: Sort field; prefix `-` for descending. Common values:
                 created_at, -created_at, updated_at, -updated_at, sequence_id,
                 -sequence_id, priority, name.
-            per_page: Page size, 1-100. Use small pages for client-side filtering.
+            per_page: Page size, 1-100; defaults to 50, and null is normalized to 50.
+            fields: Omitted uses the documented sparse default. Explicit null or empty
+                opts into the full server payload; this is an intentional compatibility
+                escape hatch.
             cursor: Pagination cursor from previous response.next_cursor.
             expand: Comma-separated relations to expand. Common values:
                 assignees,state,labels,parent. Expanded relations may be objects;
@@ -347,12 +348,15 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         """
         client, workspace_slug = get_plane_client_context()
 
+        per_page = _validate_page(per_page, "per_page", 50)
+        # None is an explicit full-payload opt-in; the default above is sparse.
+        request_fields = "" if fields is None else fields
         params = WorkItemQueryParams(
             order_by=order_by,
             per_page=per_page,
             cursor=cursor,
             expand=expand,
-            fields=fields,
+            fields=request_fields,
             external_id=external_id,
             external_source=external_source,
         )
@@ -576,12 +580,15 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         project_id: str | None = None,
         group_by: str | None = None,
         sub_group_by: str | None = None,
+        max_pages: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> dict[str, Any]:
         """
-        Count work items across the workspace with optional grouping.
-
-        Use this for analytics — "how many urgent items?", "distribution by state?" —
-        without fetching full work item payloads.
+        Count work items in a project with optional grouping. Use this instead of
+        list_work_items for a raw total or analytics such as distribution by state;
+        ungrouped counts use Plane's server-reported total_count with one lightweight
+        GET (per_page=1, fields=id). Grouped counts require an expensive client-side
+        full scan and are bounded by max_pages. Plane self-host has no safe workspace
+        count endpoint, so project_id is required for actual counting.
 
         Args:
             group_by: Dimension to group counts by. Supported values:
@@ -589,7 +596,19 @@ def register_work_item_tools(mcp: FastMCP) -> None:
                 labels__id, assignees__id, issue_module__module_id,
                 release_work_items__release_id, cycle_id, milestone_id,
                 created_by, target_date, start_date.
-            sub_group_by: Second dimension for nested grouping (requires group_by).
+            sub_group_by: Second dimension for nested grouping (requires group_by);
+                validation fails before any network request when group_by is absent.
+            max_pages: Grouped counts scan project pages client-side at 100 items/page;
+                defaults to 20 and must be 1-100. There is no continuation token for
+                partial aggregates: hitting the bound, repeated/missing cursor,
+                duplicate/missing work-item IDs, empty continuing pages, or inconsistent
+                total_count returns grouped_count_incomplete with count_incomplete,
+                reason, pages_scanned, total_scanned, total_available and a hint;
+                no partial grouped_counts are returned. For a scan-bound failure,
+                retry the entire scan with a larger max_pages. For inconsistent
+                pages, retry after source changes settle. Offset pagination is not
+                snapshot-isolated; unchanged totals cannot detect all concurrent edits.
+                max_pages is ignored for ungrouped counts; no automatic retries.
 
         Returns:
             grouped_by: The group_by field used (null if none).
@@ -600,13 +619,90 @@ def register_work_item_tools(mcp: FastMCP) -> None:
                 Keys are UUIDs for FK fields, plain strings for priority/state__group,
                 ISO dates for target_date/start_date, "None" for unset values.
         """
+        if isinstance(max_pages, bool) or not 1 <= max_pages <= 100:
+            raise ValueError("max_pages must be between 1 and 100")
+        if sub_group_by is not None and group_by is None:
+            raise ValueError("sub_group_by requires group_by")
         client, workspace_slug = get_plane_client_context()
         if project_id is None:
             return {
                 "error": "workspace_count_unavailable_on_plane_self_host",
                 "hint": "Pass project_id so count_work_items can count safely on Plane self-host.",
             }
-        items = _fetch_project_work_items(client, workspace_slug, project_id, expand="assignees,labels,state")
+        path = f"{workspace_slug}/projects/{project_id}/work-items"
+        if group_by is None:
+            response = client.work_items._get(path, params={"per_page": 1, "fields": "id"})
+            total = response.get("total_count")
+            if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                return {
+                    "error": "invalid_total_count",
+                    "hint": "Plane returned no usable total_count; retry or use grouped count.",
+                }
+            return _count_items([], None, None) | {"total_count": total}
+
+        params = WorkItemQueryParams(per_page=100, expand="assignees,labels,state", fields=None)
+        items: list[dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        seen_ids: set[str] = set()
+        pages = 0
+        total_available = None
+        incomplete_reason = None
+        while pages < max_pages:
+            response = client.work_items._get(path, params=params.model_dump(exclude_none=True))
+            pages += 1
+            page_items = response.get("results") or []
+            items.extend(page_items)
+            page_total = response.get("total_count")
+            if isinstance(page_total, bool) or not isinstance(page_total, int) or page_total < 0:
+                incomplete_reason = "invalid_total_count"
+                total_available = page_total
+                break
+            if total_available is None:
+                total_available = page_total
+            elif page_total != total_available:
+                incomplete_reason = "total_count_changed"
+                break
+            if not page_items and response.get("next_page_results"):
+                incomplete_reason = "empty_page_no_progress"
+                break
+            more = bool(response.get("next_page_results"))
+            cursor = response.get("next_cursor")
+            if more:
+                if not isinstance(cursor, str) or not cursor:
+                    incomplete_reason = "missing_continuation_cursor"
+                    break
+                if cursor in seen_cursors:
+                    incomplete_reason = "repeated_cursor"
+                    break
+                seen_cursors.add(cursor)
+            for item in page_items:
+                item_id = item.get("id")
+                if not isinstance(item_id, str) or not item_id:
+                    incomplete_reason = "missing_work_item_id"
+                    break
+                if item_id in seen_ids:
+                    incomplete_reason = "duplicate_work_item_id"
+                    break
+                seen_ids.add(item_id)
+            if incomplete_reason:
+                break
+            if not more:
+                if total_available != len(items):
+                    incomplete_reason = "total_count_mismatch"
+                break
+            params.cursor = cursor
+        else:
+            incomplete_reason = "max_pages_reached"
+        if incomplete_reason:
+            return {
+                "error": "grouped_count_incomplete",
+                "count_incomplete": True,
+                "pages_scanned": pages,
+                "total_scanned": len(items),
+                "total_available": total_available,
+                "hint": "Retry the entire grouped count with a larger max_pages, or use filter_work_items/cache.",
+                "reason": incomplete_reason,
+            }
         return _count_items(items, group_by, sub_group_by)
 
     @mcp.tool()

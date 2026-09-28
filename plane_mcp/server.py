@@ -7,11 +7,20 @@ import os
 from fastmcp import FastMCP
 from mcp.types import Icon
 
-from plane_mcp.auth import PlaneHeaderAuthProvider, PlaneOAuthProvider
+from plane_mcp.discovery import CompactToolSchemas
 from plane_mcp.instructions import SERVER_INSTRUCTIONS
 from plane_mcp.middleware import PlaneLoggingMiddleware
-from plane_mcp.storage import build_token_store
 from plane_mcp.tools import register_tools
+
+
+def _configure_mcp(mcp: FastMCP) -> FastMCP:
+    """Share listing/logging policy across transports without loading auth backends."""
+    mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=os.getenv("LOG_PAYLOADS", "false").lower() == "true"))
+    register_tools(mcp)
+    if os.getenv("PLANE_MCP_COMPACT_SCHEMAS", "true").lower() == "true":
+        mcp.add_transform(CompactToolSchemas())
+    return mcp
+
 
 # Baseline redirect URIs shipped with the server. Additional patterns can be
 # supplied at runtime via PLANE_OAUTH_ALLOWED_REDIRECT_URIS (comma-separated) so
@@ -50,6 +59,9 @@ def get_allowed_client_redirect_uris() -> list[str]:
 
 def get_oauth_mcp(base_path: str = "/") -> FastMCP:
     """Build the FastMCP instance for the OAuth HTTP / SSE transports."""
+    from plane_mcp.auth import PlaneOAuthProvider
+    from plane_mcp.storage import build_token_store
+
     oauth_mcp = FastMCP(
         "Plane MCP Server",
         instructions=SERVER_INSTRUCTIONS,
@@ -67,29 +79,26 @@ def get_oauth_mcp(base_path: str = "/") -> FastMCP:
             allowed_client_redirect_uris=get_allowed_client_redirect_uris(),
         ),
     )
-    oauth_mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=True))
-    register_tools(oauth_mcp)
-    return oauth_mcp
+    return _configure_mcp(oauth_mcp)
 
 
-def get_header_mcp():
+def get_header_mcp() -> FastMCP:
+    from plane_mcp.auth import PlaneHeaderAuthProvider
+
     header_mcp = FastMCP(
         "Plane MCP Server (header-http)",
         instructions=SERVER_INSTRUCTIONS,
         auth=PlaneHeaderAuthProvider(
             required_scopes=["read", "write"],
+            cache_ttl_seconds=float(os.getenv("PLANE_MCP_AUTH_CACHE_TTL_SECONDS", "0")),
         ),
     )
-    header_mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=True))
-    register_tools(header_mcp)
-    return header_mcp
+    return _configure_mcp(header_mcp)
 
 
-def get_stdio_mcp():
+def get_stdio_mcp() -> FastMCP:
     stdio_mcp = FastMCP(
         "Plane MCP Server (stdio)",
         instructions=SERVER_INSTRUCTIONS,
     )
-    stdio_mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=True))
-    register_tools(stdio_mcp)
-    return stdio_mcp
+    return _configure_mcp(stdio_mcp)

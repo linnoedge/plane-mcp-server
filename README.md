@@ -4,7 +4,7 @@ A Model Context Protocol (MCP) server for Plane integration. This server provide
 
 ## About this fork
 
-This repository is a fork of the official Plane MCP Server maintained by Plane. It maintains a focused tool surface for self-hosted Plane instances, especially Plane `v1.3.1`, with compatibility behavior for endpoints that are unavailable or differ from newer deployments.
+This repository is a fork of the official Plane MCP Server maintained by Plane. It maintains a focused tool surface for self-hosted Plane instances, including compatibility behavior for Plane CE `v1.3.1` and the public lite APIs introduced in `v1.4.x`. Plane `v1.4.2` compatibility is based on source and mocked contracts; validate against your edition and deployment before upgrading production.
 
 Use this fork when your MCP client connects to a self-hosted Plane workspace and the official server returns 404/403 responses, ignores PQL filters, or produces oversized responses from fallback endpoints.
 
@@ -61,21 +61,41 @@ Start the HTTP server with:
 plane-mcp-server http
 ```
 
-The HTTP process serves OAuth-authenticated streamable HTTP at `/http/mcp`, API-key-authenticated streamable HTTP at `/http/api-key/mcp`, and the legacy OAuth SSE transport at `/sse`. The API-key endpoint uses `Authorization: Bearer <api-key>` and `X-Workspace-Slug: <workspace-slug>`. Set `MCP_PATH_PREFIX` to prepend the same path segment to these routes.
+By default, the HTTP process serves OAuth-authenticated streamable HTTP at `/http/mcp`, API-key-authenticated streamable HTTP at `/http/api-key/mcp`, and the legacy OAuth SSE transport at `/sse`. The API-key endpoint uses `Authorization: Bearer <api-key>` and `X-Workspace-Slug: <workspace-slug>`. Set `MCP_PATH_PREFIX` to prepend the same path segment to these routes.
+
+For a self-hosted API-key-only deployment, avoid initializing OAuth and legacy SSE:
+
+```bash
+PLANE_MCP_HTTP_AUTH=api-key plane-mcp-server http
+```
+
+The endpoint stays `/http/api-key/mcp`; configure `PLANE_BASE_URL` and send the headers above. OAuth configuration is not required in this mode. Restart the MCP process/client connection after changing code or environment variables.
+
+`PLANE_MCP_HTTP_AUTH=all` preserves the historical default; `oauth` enables only OAuth HTTP. `PLANE_MCP_ENABLE_SSE` defaults to `true` in `all`/legacy `sse` mode and `false` for single-auth HTTP modes. SSE with `api-key` mode is rejected because the legacy SSE endpoint uses OAuth. Disabled modes have no mounted endpoints.
 
 ### 3. SSE Transport (Legacy)
 
-Running `plane-mcp-server http` also exposes the legacy OAuth-only SSE transport at `/sse`; there is no separate standalone SSE invocation. New clients should use streamable HTTP instead.
+The default `plane-mcp-server http` configuration also exposes OAuth-only SSE at `/sse`. `plane-mcp-server sse` is a legacy alias for the combined HTTP server with SSE enabled by default, not an SSE-only process. New clients should use streamable HTTP instead; use `PLANE_MCP_ENABLE_SSE=false` to disable legacy SSE.
 
 ## Self-hosted Plane compatibility
 
 This fork includes compatibility behavior for older/self-hosted Plane deployments:
 
-- Falls back when `*-lite` endpoints are not available for projects, modules, cycles, members, and related resources.
+- Uses lightweight project/member endpoints with fallbacks where supported. Existing cycles/modules tools return an empty compatibility envelope on HTTP 404; this is not proof that an older server has no such records. Plane CE `v1.4.x` adds public lite endpoints for these resources.
 - Uses the self-host-compatible search endpoint with `search=`.
-- Does not expose PQL because affected self-hosted versions may ignore it and return misleading unfiltered data.
-- Provides project-scoped SQLite filtering and counting for work items.
-- Keeps workspace-wide work item counts conservative when the backend cannot provide them safely.
+- Does not expose PQL: CE `v1.3.1` may ignore it, while CE `v1.4.2` explicitly rejects `pql`/`filters` on the project work-item list. Structured work-item filters remain local.
+- Provides project-scoped SQLite filtering. Ungrouped counts use backend `total_count`; grouped counts use a bounded scan and refuse to report incomplete aggregates as exact.
+- Keeps workspace-wide work-item counts conservative when the backend cannot provide them safely.
+- Selects full project responses for membership/lead filters: lite responses omit required metadata. Missing filter metadata produces an explicit error, not a false no-match. Arbitrary `member_id` filtering is unsupported when the backend omits member lists.
+
+### Read-tool defaults and continuation
+
+- `list_work_items` defaults to **50 items** (also for `per_page=null`) and a sparse fieldset without description HTML. Pass `fields=null` or `fields=""` to request the full upstream record; use `retrieve_work_item` for detail. `expand` expands relations still present in `fields`; no rich server-side filtering is assumed.
+- `list_projects` defaults to **50 items**; explicit page sizes are limited to **1–100**. Follow the returned native Plane cursor with the same page size and ordering. It is a list, not a filtered search.
+- `filter_projects` has its own opaque `next_cursor`: pass it unchanged with the same workspace, filters, `per_page` and `order_by`. It preserves unconsumed items within a fetched page when `limit < per_page`; legacy Plane cursors remain accepted for initial calls. `limit` (clamped to 1–100) bounds returned matches; `max_pages` bounds logical pages, not total matches. Each lite→404→full fallback consumes two data requests but one `pages_scanned`. Scans are offset-based, not snapshot-isolated: concurrent edits can still shift pages.
+- `count_work_items(project_id=...)` makes one data request (`per_page=1`, `fields=id`) for an ungrouped backend count. With `group_by`, `max_pages` defaults to **20** (1–100), scanning at most 100 items/page. Incomplete/inconsistent scans return an error with scan metadata and **no partial counts**; retry from the start with a larger budget. It does not offer aggregate continuation.
+
+Changing defaults reduces response size without renaming tools. Existing callers that depend on descriptions/full fields should explicitly request them. API-key validation may add a separate request in HTTP mode; "one data request" excludes authentication.
 
 ## Configuration
 
@@ -142,6 +162,20 @@ export PLANE_OAUTH_ALLOWED_REDIRECT_URIS="https://client.example.com/callback,ht
 ```
 
 Patterns support glob matching (`*` matches any port, path segment, or subdomain). For security, keep the host pinned and wildcard only the port/path.
+
+### Runtime and discovery
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `PLANE_MCP_COMPACT_SCHEMAS` | `true` | Omit optional output schemas from `tools/list`; names, input schemas, descriptions and structured results stay intact. Set `false` if clients require advertised output validation. |
+| `PLANE_MCP_HTTP_AUTH` | `all` | `api-key`, `oauth`, or historical `all`. Only chosen servers are initialized. |
+| `PLANE_MCP_ENABLE_SSE` | Mode-dependent | Legacy SSE: enabled for `all`/`sse`, disabled for single-auth HTTP. Requires OAuth. |
+| `PLANE_MCP_AUTH_CACHE_TTL_SECONDS` | `0` | Optional **0–60 second** positive API-key validation cache; `0` revalidates every request. Bounded to 256 entries, isolated by origin/workspace/key. |
+| `LOG_PAYLOADS` | `false` | Opt into request/response payload logs; content may include sensitive work-item data. |
+
+SDK clients reuse connections within each worker thread, scoped by base URL, workspace, auth mode and credential fingerprint, with at most four cached clients per thread. Sessions are not shared concurrently across threads and are closed on eviction/shutdown. Credential rotation selects a different client. Header authentication has a separate reusable async validation pool.
+
+**Authentication cache trade-off:** enabling a TTL permits a revoked key to pass MCP authentication/discovery until its cached validation expires (at most the configured TTL). Plane still authorizes upstream data operations, but this is not immediate revocation. Leave the default `0` for strict validation; errors are never cached as valid. Do not use TTL as a substitute for securing the MCP endpoint.
 
 ### Logging
 

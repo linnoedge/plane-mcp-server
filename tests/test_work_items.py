@@ -446,4 +446,8 @@ def test_list_work_items_remains_backward_compatible(monkeypatch):
 
     registry.tools["list_work_items"]("project", per_page=10, cursor="cursor-2")
 
-    assert captured["params"] == {"per_page": 10, "cursor": "cursor-2"}
+    assert captured["params"] == {
+        "per_page": 10,
+        "cursor": "cursor-2",
+        "fields": work_items_module._DEFAULT_WORK_ITEM_FIELDS,
+    }

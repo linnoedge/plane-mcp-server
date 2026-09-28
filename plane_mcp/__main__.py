@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -14,6 +14,7 @@ from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount
 
+from plane_mcp.client import close_plane_clients
 from plane_mcp.server import get_header_mcp, get_oauth_mcp, get_stdio_mcp
 
 LOG_USER_INFO: bool = os.getenv("LOG_USER_INFO", "").lower() == "true"
@@ -116,14 +117,73 @@ class ServerMode(Enum):
     HTTP = "http"
 
 
-@asynccontextmanager
-async def combined_lifespan(oauth_app, header_app, sse_app):
-    """Combine lifespans from both OAuth and Header MCP apps."""
-    # Start both lifespans
-    async with oauth_app.lifespan(oauth_app):
-        async with header_app.lifespan(header_app):
-            async with sse_app.lifespan(sse_app):
+def build_http_app(server_mode: ServerMode = ServerMode.HTTP) -> Starlette:
+    """Build only the requested authentication/transport apps.
+
+    The historical all-transports deployment remains the default. Single-user
+    self-hosts can select PLANE_MCP_HTTP_AUTH=api-key without configuring OAuth.
+    PLANE_MCP_ENABLE_SSE defaults to true only for legacy `all`/`sse` mode.
+    """
+    auth_mode = os.getenv("PLANE_MCP_HTTP_AUTH", "all").lower()
+    if auth_mode not in {"all", "api-key", "oauth"}:
+        raise ValueError("PLANE_MCP_HTTP_AUTH must be all, api-key, or oauth")
+    default_sse = server_mode == ServerMode.SSE or auth_mode == "all"
+    enable_sse = os.getenv("PLANE_MCP_ENABLE_SSE", str(default_sse)).lower() == "true"
+    if auth_mode == "api-key" and (enable_sse or server_mode == ServerMode.SSE):
+        raise ValueError("Legacy SSE requires OAuth; select HTTP api-key mode without SSE")
+    prefix = os.getenv("MCP_PATH_PREFIX", "").rstrip("/")
+    if prefix and not prefix.startswith("/"):
+        raise ValueError("MCP_PATH_PREFIX must start with /")
+
+    apps = []
+    closers = []
+    routes = []
+    well_known_routes = []
+    if auth_mode in {"all", "oauth"}:
+        oauth_mcp = get_oauth_mcp(prefix + "/http")
+        oauth_app = oauth_mcp.http_app(stateless_http=True)
+        apps.append(oauth_app)
+        well_known_routes.extend(oauth_mcp.auth.get_well_known_routes(mcp_path="/mcp"))
+    if auth_mode in {"all", "api-key"}:
+        header_mcp = get_header_mcp()
+        header_app = header_mcp.http_app(stateless_http=True)
+        apps.append(header_app)
+        closers.append(header_mcp.auth.aclose)
+        # The more specific path must precede the /http mount.
+        routes.append(Mount(prefix + "/http/api-key", app=header_app))
+    if auth_mode in {"all", "oauth"}:
+        routes.append(Mount(prefix + "/http", app=oauth_app))
+    if enable_sse:
+        sse_mcp = get_oauth_mcp(prefix)
+        sse_app = sse_mcp.http_app(transport="sse")
+        apps.append(sse_app)
+        well_known_routes.extend(sse_mcp.auth.get_well_known_routes(mcp_path="/sse"))
+        routes.append(Mount(prefix or "/", app=sse_app))
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            async with AsyncExitStack() as stack:
+                for child in apps:
+                    await stack.enter_async_context(child.lifespan(child))
                 yield
+        finally:
+            # Child lifespans stop serving calls before shared transports close.
+            try:
+                for close in closers:
+                    await close()
+            finally:
+                close_plane_clients()
+
+    app = Starlette(routes=[*well_known_routes, *routes], lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    return app
 
 
 def main() -> None:
@@ -139,45 +199,14 @@ def main() -> None:
         if not os.getenv("PLANE_WORKSPACE_SLUG"):
             raise ValueError("PLANE_WORKSPACE_SLUG is not set")
 
-        get_stdio_mcp().run()
+        try:
+            get_stdio_mcp().run()
+        finally:
+            close_plane_clients()
         return
 
-    if server_mode == ServerMode.HTTP:
-        prefix = os.getenv("MCP_PATH_PREFIX") or ""
-
-        oauth_mcp = get_oauth_mcp(prefix + "/http")
-        oauth_app = oauth_mcp.http_app(stateless_http=True)
-        header_app = get_header_mcp().http_app(stateless_http=True)
-
-        sse_mcp = get_oauth_mcp(prefix)
-        sse_app = sse_mcp.http_app(transport="sse")
-
-        # mcp_path is appended to the auth provider's base_url to form the
-        # advertised resource URL. base_url already carries the prefix, so these
-        # stay at /mcp and /sse to avoid double-prefixing.
-        oauth_well_known = oauth_mcp.auth.get_well_known_routes(mcp_path="/mcp")
-        sse_well_known = sse_mcp.auth.get_well_known_routes(mcp_path="/sse")
-
-        app = Starlette(
-            routes=[
-                # Well-known routes for OAuth and Header HTTP
-                *oauth_well_known,
-                *sse_well_known,
-                # Mount both MCP servers
-                Mount(prefix + "/http/api-key", app=header_app),
-                Mount(prefix + "/http", app=oauth_app),
-                Mount(prefix or "/", app=sse_app),
-            ],
-            lifespan=lambda app: combined_lifespan(oauth_app, header_app, sse_app),
-        )
-
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=False,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+    if server_mode in {ServerMode.HTTP, ServerMode.SSE}:
+        app = build_http_app(server_mode)
 
         # Configure uvicorn loggers to use JSON formatting too
         for uv_logger_name in ("uvicorn", "uvicorn.error"):
