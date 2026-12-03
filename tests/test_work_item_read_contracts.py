@@ -25,17 +25,17 @@ def test_tools_list_exposes_defaults_schema_and_docs():
     tools = asyncio.run(inspect())
     listing = tools["list_work_items"]
     schema = listing.inputSchema
-    assert "default per_page is 50" in listing.description
+    assert "defaults to 50" in schema["properties"]["per_page"]["description"]
     assert schema["properties"]["per_page"]["default"] == 50
     per_page_schema = schema["properties"]["per_page"]
     numeric_schema = next(item for item in per_page_schema["anyOf"] if item.get("type") == "integer")
     assert numeric_schema["minimum"] == 1
     assert numeric_schema["maximum"] == 100
     assert schema["properties"]["fields"]["anyOf"]
-    assert "default sparse fields" in listing.description
+    assert "sparse fieldset by default" in schema["properties"]["fields"]["description"]
     assert "project" in schema["properties"]["fields"]["default"].split(",")
     assert "CE v1.3.1/v1.4.2" in listing.description
-    assert "no automatic cross-project" in listing.description
+    assert "No cross-project scan" in listing.description
     assert {s["type"] for s in schema["properties"]["fields"]["anyOf"]} == {"string", "null"}
 
     count = tools["count_work_items"]
@@ -43,9 +43,10 @@ def test_tools_list_exposes_defaults_schema_and_docs():
     assert count.inputSchema["properties"]["max_pages"]["default"] == 20
     assert count.inputSchema["properties"]["max_pages"]["minimum"] == 1
     assert count.inputSchema["properties"]["max_pages"]["maximum"] == 100
-    assert "grouped_count_incomplete" in count.description
+    contract = count.description + str(count.inputSchema)
+    assert "grouped_count_incomplete" in contract
     for text in ("duplicate/missing", "reason", "snapshot-isolated", "no automatic retries"):
-        assert text in count.description
+        assert text in contract
 
 
 def test_realistic_mcp_call_uses_safe_default_fields(monkeypatch):

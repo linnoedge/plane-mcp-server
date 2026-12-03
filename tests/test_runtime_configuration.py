@@ -30,13 +30,46 @@ def test_compact_catalogue_preserves_discovery_contract_and_can_opt_out(monkeypa
     compact = asyncio.run(_catalogue(server.get_stdio_mcp()))
     assert len(compact) == len(full) == 56
     assert any("outputSchema" in tool for tool in full.values())
-    assert compact == {name: {k: v for k, v in tool.items() if k != "outputSchema"} for name, tool in full.items()}
+    assert compact.keys() == full.keys()
+    assert compact["list_work_items"]["inputSchema"] != full["list_work_items"]["inputSchema"]
+    assert any("outputSchema" in tool for tool in compact.values()) is False
+
+    def assert_no_nullable_null_defaults(node):
+        if isinstance(node, dict):
+            for prop in node.get("properties", {}).values():
+                assert not (
+                    prop.get("default", object()) is None
+                    and any(isinstance(v, dict) and v.get("type") == "null" for v in prop.get("anyOf", []))
+                )
+            for value in node.values():
+                assert_no_nullable_null_defaults(value)
+        elif isinstance(node, list):
+            for value in node:
+                assert_no_nullable_null_defaults(value)
+
+    for tool in compact.values():
+        assert_no_nullable_null_defaults(tool["inputSchema"])
 
     def size(data):
         return len(json.dumps({"tools": list(data.values())}, separators=(",", ":")).encode())
 
     assert size(compact) < size(full) * 0.5
     assert size(compact) < 80_000
+
+
+def test_compact_schema_keeps_explicit_none_call_working(monkeypatch):
+    def get_page(path, params):
+        return {"results": [], "total_count": 0, "count": 0}
+
+    fake = SimpleNamespace(work_items=SimpleNamespace(_get=get_page))
+    monkeypatch.setattr(work_items, "get_plane_client_context", lambda: (fake, "ws"))
+
+    async def call():
+        async with Client(server.get_stdio_mcp()) as client:
+            return await client.call_tool("list_work_items", {"project_id": None})
+
+    result = asyncio.run(call())
+    assert result.structured_content["results"] == []
 
 
 def test_compaction_preserves_structured_tool_call_result(monkeypatch):

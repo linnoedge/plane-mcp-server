@@ -99,6 +99,12 @@ Changing defaults reduces response size without renaming tools. Existing callers
 
 ## Configuration
 
+Attachment URL uploads honor HTTP_PROXY/HTTPS_PROXY and NO_PROXY on each redirect.
+When a proxy is selected, it resolves target hostnames and its network policy is
+the sole SSRF control for those hostnames; configure it to block private/internal
+networks. Private/reserved IP literals are still rejected locally. Direct fetches
+validate all DNS answers and pin connections to a validated public IP.
+
 ### Authentication
 
 The server requires authentication via environment variables:
@@ -125,7 +131,9 @@ export PLANE_WORKSPACE_SLUG="<workspace-slug>"
 - Sharing: SQLite WAL mode and a 30-second busy timeout allow MCP server processes on the same filesystem and configured with the same cache file to share cached data. This does not provide cache sharing across hosts or filesystems. A per-project lease prevents duplicate concurrent synchronization.
 - Isolation: rows are scoped by Plane server, workspace, a hash of the active credential, and project. Raw credentials are not stored in the cache.
 
-Each call fetches at most `max_pages` pages of up to `per_page` items, ordered by descending `updated_at`. An unfinished scan stores its cursor and returns `sync.status` as `partial`; a later call resumes it. A completed scan returns `synced`. If another process holds the synchronization lease, the call filters the current cache and returns `busy`. The `sync` object also reports `pages_fetched`, `items_upserted`, and the current `watermark`.
+`PLANE_MCP_CACHE_FRESH_SECONDS` defaults to 60; `0` disables reuse. An initialized project with no pending cursor skips fetching while its last completed sync is younger than this window and daily full reconciliation is not due. This returns `sync.status="fresh"`, `age_seconds`, zero `pages_fetched`/`items_upserted`, and the watermark. Use `refresh=true` to force normal synchronization. Successful MCP work-item mutations invalidate project freshness; external edits may lag until the window expires. Weekly report collection always forces its full scan.
+
+Each synchronization fetches at most `max_pages` pages of up to `per_page` items, ordered by descending `updated_at`. An unfinished scan stores its cursor and returns `sync.status` as `partial`; a later call resumes it. A completed scan returns `synced`. If another process holds the synchronization lease, the call filters the current cache and returns `busy`. The `sync` object also reports `pages_fetched`, `items_upserted`, and the current `watermark`.
 
 After initialization, synchronization normally fetches only records at or newer than the saved watermark. A `filter_work_items` call made after the 24-hour full-sync interval has elapsed triggers a full scan; there is no background reconciliation job. The full scan assigns a new generation and removes cached rows not seen in that completed scan, reconciling deletions. Bounded full scans resume across later filter calls, and deletion reconciliation occurs only after the scan completes.
 
@@ -167,13 +175,15 @@ Patterns support glob matching (`*` matches any port, path segment, or subdomain
 
 | Variable | Default | Behavior |
 |---|---|---|
+| `PLANE_MCP_TOOLSETS` | `all` | Comma-separated groups: `core` (projects, work items, states, labels, users, workspaces), `activities`, `collab` (comments, links, relations, attachments), `planning` (cycles, modules, pages, intake, initiatives, types, properties), `report` (weekly report). `all` includes every group and may be combined. Unknown names fail startup. |
+| `PLANE_MCP_READ_ONLY` | `false` | `true` removes create/update/delete/manage/upload tools from discovery and execution. Read tools advertise `readOnlyHint`; delete tools and project archive advertise `destructiveHint`. |
 | `PLANE_MCP_COMPACT_SCHEMAS` | `true` | Omit optional output schemas from `tools/list`; names, input schemas, descriptions and structured results stay intact. Set `false` if clients require advertised output validation. |
 | `PLANE_MCP_HTTP_AUTH` | `all` | `api-key`, `oauth`, or historical `all`. Only chosen servers are initialized. |
 | `PLANE_MCP_ENABLE_SSE` | Mode-dependent | Legacy SSE: enabled for `all`/`sse`, disabled for single-auth HTTP. Requires OAuth. |
 | `PLANE_MCP_AUTH_CACHE_TTL_SECONDS` | `0` | Optional **0–60 second** positive API-key validation cache; `0` revalidates every request. Bounded to 256 entries, isolated by origin/workspace/key. |
 | `LOG_PAYLOADS` | `false` | Opt into request/response payload logs; content may include sensitive work-item data. |
 
-SDK clients reuse connections within each worker thread, scoped by base URL, workspace, auth mode and credential fingerprint, with at most four cached clients per thread. Sessions are not shared concurrently across threads and are closed on eviction/shutdown. Credential rotation selects a different client. Header authentication has a separate reusable async validation pool.
+SDK resources, including nested resources, share one HTTP connection pool per client (4 origin pools, up to 10 pooled connections, preserving SDK retries). SDK clients reuse connections within each worker thread, scoped by base URL, workspace, auth mode and credential fingerprint, with at most four cached clients per thread. Sessions are not shared concurrently across threads and are closed on eviction/shutdown. Credential rotation selects a different client. Header authentication has a separate reusable async validation pool.
 
 **Authentication cache trade-off:** enabling a TTL permits a revoked key to pass MCP authentication/discovery until its cached validation expires (at most the configured TTL). Plane still authorizes upstream data operations, but this is not immediate revocation. Leave the default `0` for strict validation; errors are never cached as valid. Do not use TTL as a substitute for securing the MCP endpoint.
 

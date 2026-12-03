@@ -130,9 +130,10 @@ def test_full_404_is_not_retried_and_lite_fallback_is_one_logical_page(monkeypat
         projects.register_project_tools(mcp)
         async with Client(mcp) as client:
             definition = next(t for t in await client.list_tools() if t.name == "filter_projects")
-            assert "2*max_pages" in definition.description
-            assert "Logical pages" in definition.description
-            assert "clamped to 1-100" in definition.description
+            contract = definition.description + str(definition.inputSchema)
+            assert "2*max_pages" in contract
+            assert "logical" in contract
+            assert "clamped to 1-100" in contract
             result = await client.call_tool("filter_projects", {"max_pages": 1})
             assert result.structured_content["pages_scanned"] == 1
             assert calls == ["ws/projects-lite", "ws/projects"]
@@ -177,12 +178,12 @@ def test_real_mcp_archive_selection_and_continuation_contract(monkeypatch):
                 "order_by",
                 "workspace",
                 "max_pages",
-                "offset-based",
+                "Offset scans",
                 "empty",
                 "total_available",
                 "revisited",
             ):
-                assert text in tool.description
+                assert text in tool.description + str(tool.inputSchema)
             schema = tool.inputSchema["properties"]
             assert schema["max_pages"]["maximum"] == 100
             assert schema["max_pages"]["default"] == 10

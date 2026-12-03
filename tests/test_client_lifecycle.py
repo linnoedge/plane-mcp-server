@@ -175,3 +175,73 @@ def test_normalized_trailing_slash_reuses_client(monkeypatch):
     monkeypatch.setenv("PLANE_BASE_URL", "https://plane")
     assert client_module.get_plane_client_context().client is first
     client_module.close_plane_clients()
+
+
+def test_actual_sdk_shares_nested_pool_and_closes_once(monkeypatch):
+    from plane import PlaneClient
+    from plane.api.base_resource import BaseResource
+
+    monkeypatch.setattr(client_module, "PlaneClient", PlaneClient)
+    set_identity(monkeypatch, base="http://127.0.0.1:9")
+    sdk = client_module.get_plane_client_context().client
+    resources = []
+    visited = set()
+
+    def walk(value):
+        if id(value) in visited or not type(value).__module__.startswith("plane"):
+            return
+        visited.add(id(value))
+        if isinstance(value, BaseResource):
+            resources.append(value)
+        for child in vars(value).values():
+            walk(child)
+
+    walk(sdk)
+    assert len(resources) > 50
+    shared = sdk.work_items.attachments.session
+    assert all(resource.session is shared for resource in resources)
+    assert shared.get_adapter("https://")._pool_maxsize == 10
+    from unittest.mock import Mock
+
+    close = Mock(wraps=shared.close)
+    monkeypatch.setattr(shared, "close", close)
+    client_module.close_plane_clients()
+    close.assert_called_once()
+
+
+def test_shared_pool_preserves_retry_and_closes_replaced_sessions(monkeypatch):
+    from unittest.mock import Mock
+
+    from plane import PlaneClient
+    from plane.api.base_resource import BaseResource
+    from urllib3.util import Retry
+
+    sdk = PlaneClient(base_url="http://127.0.0.1:9", api_key="offline")
+    original = sdk.work_items.session
+    retry = Retry(total=7, backoff_factor=0.25, status_forcelist=[429, 503])
+    original.get_adapter("https://").max_retries = retry
+    # The first traversed resource supplies the common SDK config's retry policy.
+    resources = []
+    visited = set()
+
+    def walk(value):
+        if id(value) in visited or not type(value).__module__.startswith("plane"):
+            return
+        visited.add(id(value))
+        if isinstance(value, BaseResource):
+            resources.append(value)
+        for child in vars(value).values():
+            walk(child)
+
+    walk(sdk)
+    closes = []
+    for resource in resources:
+        resource.session.get_adapter("https://").max_retries = retry
+        close = Mock(wraps=resource.session.close)
+        monkeypatch.setattr(resource.session, "close", close)
+        closes.append(close)
+    client_module._share_resource_sessions(sdk)
+    for close in closes:
+        close.assert_called_once()
+    assert sdk.work_items.session.get_adapter("https://").max_retries is retry
+    client_module._close_client(sdk)

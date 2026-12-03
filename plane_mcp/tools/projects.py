@@ -272,51 +272,29 @@ def register_project_tools(mcp: FastMCP) -> None:
         order_by: str | None = None,
     ) -> dict[str, Any]:
         """
-        Filter/search projects client-side across paginated project pages.
-
-        Use this to find projects by exact identifier or search-like text matching
-        on name, identifier, and description. Plane self-host project-lite exposes
-        ordering, archived toggle, and cursor pagination but no rich server-side
-        filters, so this tool scans pages and filters client-side.
+        Find projects by identifier/text with client-side filters; lite has no rich filters.
+        Returns results,count,total_scanned (includes revisited records),pages_scanned,
+        total_available (upstream total),next_cursor,has_more (may include nonmatches).
+        Use opaque pmcp1 cursors that preserve intra-page offsets; keep filters/per_page/order_by
+        and workspace unchanged. Native cursors accepted initially. Invalid/repeated/
+        missing cursors and empty continuing pages error. Offset scans may shift under
+        edits. Lite HTTP 404 alone falls back to full; each pair is one logical page.
 
         Args:
-            query: Case-insensitive contains match over name, identifier, description.
-            identifier: Exact project identifier match, case-insensitive (e.g. BAM).
-            is_member: Match the full project serializer's membership flag. This
-                intentionally uses Plane's full endpoint because lite serializers omit it.
-            archived: False returns only active projects; True returns only archived;
-                null includes both. The lite request includes archived records for
-                True/null, then this tool filters archived_at client-side. No date
-                range or timestamp conversion is performed.
-            lead_id: Project lead user UUID; this uses the full endpoint because lite
-                serializers omit it. A missing lead field is an error; explicit null
-                means no lead and is a valid non-match for a supplied UUID.
-            member_id: Project member UUID. Full responses must include a members
-                or project_members array; an empty array is valid and means no match.
-                Missing/null metadata raises an unsupported-filter error, not an empty
-                result. CE project lists may not expose member arrays.
-            limit: Maximum matching projects to return, clamped to 1-100; may be
-                changed between continuation calls without changing filters.
-            per_page: Projects fetched per scanned page, 1-100. Continuations must
-                reuse the same filters and page size; opaque versioned cursors preserve
-                unconsumed items within a page. Native Plane cursors are accepted initially.
-            cursor: Optional starting cursor; malformed or mismatched opaque continuations
-                are rejected. Use the returned cursor when has_more is true.
-            max_pages: Maximum logical upstream pages in this call, 1-100 (default
-                10). A lite 404 fallback adds a second HTTP request for that page;
-                at most 2*max_pages data requests, excluding authentication.
-            order_by: Sort before scanning, e.g. created_at, -created_at, name;
-                continuation fingerprints include this ordering and workspace identity.
-
-        Returns an envelope with results, count, total_scanned, pages_scanned,
-        total_available, next_cursor, and has_more. Filtering is client-side and
-        continuation cursors are opaque ``pmcp1`` tokens preserving intra-page
-        offsets; use them unchanged. Native Plane cursors are accepted only as
-        initial cursors. Malformed/mismatched cursors, repeated cursors, empty
-        continuing pages, missing continuation or invalid intra-page offsets raise
-        an error; max_pages bounds logical pages, not fallback attempts. The source is offset-based,
-        not snapshot-isolated: concurrent edits may shift records between pages.
-        Only 404 from lite falls back to full; authorization errors propagate.
+            query: Case-insensitive substring of name, identifier or description.
+            identifier: Case-insensitive exact identifier.
+            is_member: Exact membership flag; uses full endpoint (lite omits it).
+            archived: false=active, true=archived, null includes both; client-side archived_at check, no date
+                conversion.
+            lead_id: Lead UUID; full endpoint. Missing metadata errors; explicit null is a nonmatch.
+            member_id: Member UUID; full endpoint requires members/project_members array. Missing/null metadata errors
+                on CE; empty array is a nonmatch.
+            limit: Returned matches, clamped to 1-100 (default 25); may change on continuation.
+            per_page: Logical page size 1-100 (default 100); keep unchanged on continuation.
+            cursor: Opaque continuation from next_cursor when has_more; bound to workspace, filters, per_page, order_by.
+            max_pages: Logical page budget 1-100 (default 10); lite 404 fallback costs up to 2*max_pages data requests,
+                excluding auth.
+            order_by: Upstream sort field, '-' for descending; keep unchanged on continuation.
 
         Returns:
             results: Matching projects (lite or full records depending on filters).

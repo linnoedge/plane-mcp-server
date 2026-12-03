@@ -683,74 +683,46 @@ def register_weekly_report_tools(mcp: FastMCP) -> None:
         activity_page_size: int = 100,
         activity_max_pages: int = 100,
     ) -> dict[str, Any]:
-        """Collect a complete read-only input bundle for plane-weekly-report.
+        """Collect a complete read-only plane-weekly-report bundle instead of orchestrating filters.
 
-        Use this instead of orchestrating filter_work_items and
-        filter_work_item_activities when one call must safely collect every weekly
-        candidate and its complete state history. projects accepts either an
-        identifier-to-project-ID mapping or a list of project metadata objects;
-        staff is preserved exactly as the configured identity metadata.
+        Forces a fresh-generation full scan per project, reconciling deletions;
+        no freshness shortcut. Exactly three client-side branches share a single SQLite
+        read snapshot: updated since inclusive week_start, started, and active overdue
+        before exclusive week_end. Deduplicates by project/item. Does not write files.
+        Before metadata/scans, captures one inclusive effective collection boundary;
+        updated candidates and activities are capped at this same pre-scan boundary.
+        Requested collection_started_at must be >= week_end and <= effective boundary.
+        State history is filtered client-side (self-host may ignore API filters), uses
+        order_by=created_at, validates issue/work_item/work_item_id identity, and
+        normalizes work_item while preserving state names.
+        Fetches complete states, labels, and work item types; deduplicates metadata by ID.
+        Workspace/project type HTTP 404 treats optional type metadata as unavailable;
+        every candidate state/label/type UUID must resolve or the call fails closed.
+        Metadata/activities require stable total_count and exact cumulative raw counts;
+        next_page_results is authoritative despite a final placeholder next_cursor.
+        Busy sync and activity HTTP 429 use bounded exponential backoff. Timeout,
+        non-synced cache, exhausted page bounds, truncation, unsafe continuation,
+        changing totals or identity mismatch fail the call; no partial result/token.
+        Returns tool=collect_weekly_report_bundle, requested (exactly five validated
+        input arguments with original canonical representations), metadata, work_items
+        and activities {metadata, results} aggregates, completeness flags, collection
+        with normalized UTC/effective bounds, sync attempts, branch/page counts and totals.
 
-        For every project the tool forces a forced full scan using a cache generation,
-        reconciles deletions, then runs exactly three separate client-side cache branches
-        from a single SQLite read snapshot shared by every project: updated items
-        from inclusive week_start through inclusive collection_started_at; items in
-        the started state group; and active overdue items in backlog, unstarted, or
-        started with a due date before exclusive week_end. It paginates every branch
-        using candidate_page_size and candidate_max_pages and deduplicates by project
-        and work-item ID. It never invokes other MCP tools and does not write files.
-
-        week_start, week_end, and collection_started_at must be strict ISO-8601
-        timestamps with timezone; comparisons are normalized to UTC. week_end is
-        exclusive. Before metadata and every forced project scan, the collector captures
-        one inclusive effective collection boundary. The requested collection_started_at
-        must be at or after week_end and at or before that captured boundary. Updated
-        candidates and activities are capped at this same pre-scan boundary, preventing
-        records changed during collection from leaking into the bundle. The original
-        requested bound is normalized separately from the effective bound in collection.
-        State activities are fetched directly from Plane, filtered
-        client-side to field=state and created_at at or before the inclusive
-        effective collection boundary, paginated deterministically with
-        order_by=created_at, activity_page_size, and activity_max_pages, and
-        deduplicated by activity ID. Plane self-host may
-        ignore activity filters, so all returned records are checked locally. Raw
-        activity issue, work_item, and work_item_id identities are validated, and
-        every retained state activity normalizes work_item to the candidate ID while
-        preserving old_value and new_value state names.
-
-        The collector fetches complete states, labels, and work item types metadata
-        itself for every project and the workspace using Plane list APIs. Self-host
-        servers may return 404 for workspace or project work item type endpoints;
-        this means the optional work item type feature is unavailable, so type metadata
-        is empty and candidates with no type_id remain valid. Paginated metadata APIs are followed to
-        completion using next_page_results as authoritative because self-host may
-        return a placeholder next_cursor on the final page. The collector deduplicates metadata by ID,
-        and the call fails rather than returning partial metadata when
-        a required continuation is missing or exceeds its safety bound. Activity
-        pagination applies the same final-page placeholder-cursor compatibility. Metadata and activity
-        pagination require stable total_count on every page and an exact cumulative raw
-        result count. The collector resolves every candidate state, label, and type UUID
-        in the gathered metadata or the call fails closed.
-
-        A cache sync status of busy is retried until sync_timeout_seconds, whose
-        180-second default exceeds the 120-second cache lease, using bounded
-        exponential backoff beginning at retry_initial_backoff_seconds and
-        capped by retry_max_backoff_seconds. The same timeout and backoff settings retry
-        HTTP 429 responses while fetching activity history. sync_max_pages bounds each cache sync.
-        The call fails rather than returning partial data on timeout, a non-synced
-        cache, exhausted candidate or activity page bounds, truncation, unsafe
-        continuation, changing totals, or project/work-item mismatch.
-
-        Returns tool=collect_weekly_report_bundle and requested containing exactly the
-        five validated input arguments projects, staff, week_start, week_end, and
-        collection_started_at so a finalizer can bind the result to its prepared request.
-        Their original canonical representations are retained exactly; normalized UTC
-        boundaries are reported separately in collection. The result also includes
-        metadata plus separate work_items and activities aggregates shaped as
-        {metadata, results}, explicit completeness flags, and collection metadata with
-        the separately captured effective boundary, sync attempts, branch/page counts,
-        and totals. There is no continuation token because success guarantees the
-        complete aggregate.
+        Args:
+            projects: Identifier-to-ID mapping or list of project metadata objects.
+            staff: Configured identity metadata, preserved exactly.
+            week_start: Inclusive ISO-8601 timestamp with timezone, compared in UTC.
+            week_end: Exclusive ISO-8601 timestamp with timezone, compared in UTC.
+            collection_started_at: Requested ISO-8601 timestamp with timezone; validated separately from effective
+                bound.
+            sync_timeout_seconds: Busy/429 retry timeout; default 180 seconds exceeds the 120-second cache lease.
+            retry_initial_backoff_seconds: Initial exponential retry delay; default 0.1 seconds.
+            retry_max_backoff_seconds: Retry delay cap; default 2 seconds.
+            sync_max_pages: Maximum pages per forced full scan; default 1000; restarts from scratch on retry.
+            candidate_page_size: Rows per branch page; default 100.
+            candidate_max_pages: Maximum pages per candidate branch; default 1000.
+            activity_page_size: Activities per upstream page; default 100.
+            activity_max_pages: Maximum pages per item's complete activity history; default 100.
         """
         return collect_bundle(
             projects,

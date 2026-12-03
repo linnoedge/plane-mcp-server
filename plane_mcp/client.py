@@ -12,6 +12,9 @@ from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.utilities.logging import get_logger
 from plane import PlaneClient
+from plane.api.base_resource import BaseResource
+from requests import Session
+from requests.adapters import HTTPAdapter
 
 logger = get_logger(__name__)
 
@@ -29,6 +32,53 @@ class PlaneClientContext(NamedTuple):
 
     client: PlaneClient
     workspace_slug: str
+
+
+def _share_resource_sessions(client: PlaneClient) -> None:
+    """Give this thread-owned client one pool, preserving the SDK retry policy."""
+    shared = None
+    visited: set[int] = set()
+    replaced: dict[int, Any] = {}
+
+    def walk(value: Any) -> None:
+        nonlocal shared
+        if id(value) in visited:
+            return
+        visited.add(id(value))
+        module = type(value).__module__
+        if module != "plane" and not module.startswith("plane."):
+            return
+        if isinstance(value, BaseResource):
+            original = value.session
+            if shared is None:
+                shared = Session()
+                for scheme in ("http://", "https://"):
+                    shared.mount(
+                        scheme,
+                        HTTPAdapter(
+                            pool_connections=4,
+                            pool_maxsize=10,
+                            max_retries=original.get_adapter(scheme).max_retries,
+                        ),
+                    )
+            replaced[id(original)] = original
+            value.session = shared
+        for name, child in vars(value).items():
+            if name.startswith("_") and name not in ("_session", "_client", "_http_client"):
+                continue
+            children = (
+                child.values()
+                if isinstance(child, dict)
+                else child
+                if isinstance(child, (list, tuple, set, frozenset))
+                else (child,)
+            )
+            for item in children:
+                walk(item)
+
+    walk(client)
+    for original in replaced.values():
+        original.close()
 
 
 def _close_client_value(value: Any, visited: set[int]) -> None:
@@ -158,6 +208,7 @@ def get_plane_client_context() -> PlaneClientContext:
             client = PlaneClient(base_url=base_url, access_token=access_token)
         else:
             client = PlaneClient(base_url=base_url, api_key=api_key)
+        _share_resource_sessions(client)
         cache[key] = client
         if len(cache) > _CLIENT_CACHE_SIZE:
             _, evicted = cache.popitem(last=False)

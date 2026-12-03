@@ -841,6 +841,7 @@ async def _listed_tool():
 def test_tools_list_exposes_comprehensive_description_and_schema():
     tool = asyncio.run(_listed_tool())
 
+    contract = (tool.description + str(tool.inputSchema)).lower()
     for text in (
         "exactly three",
         "updated",
@@ -848,38 +849,38 @@ def test_tools_list_exposes_comprehensive_description_and_schema():
         "overdue",
         "client-side",
         "exclusive",
-        "ISO-8601",
+        "iso-8601",
         "timezone",
         "busy",
         "exponential backoff",
-        "HTTP 429",
+        "http 429",
         "complete",
         "does not write files",
         "normalizes work_item",
         "issue",
         "states, labels, and work item types",
-        "deduplicates metadata by ID",
-        "fails rather than returning partial metadata",
+        "deduplicates metadata by id",
+        "fail",
         "forced full scan",
         "deletions",
-        "single SQLite read snapshot",
-        "requested collection_started_at",
-        "Before metadata and every forced project scan",
-        "capped at this same pre-scan boundary",
+        "single sqlite",
+        "collection_started_at",
+        "before metadata/scans",
+        "pre-scan boundary",
         "tool=collect_weekly_report_bundle",
-        "five validated input arguments",
-        "original canonical representations are retained exactly",
+        "five validated",
+        "canonical representations",
         "effective collection boundary",
         "stable total_count",
         "cumulative raw",
-        "resolves every candidate state, label, and type UUID",
+        "uuid must resolve",
         "order_by=created_at",
         "placeholder next_cursor",
-        "next_page_results as authoritative",
-        "workspace or project work item type endpoints",
-        "optional work item type feature is unavailable",
+        "next_page_results is authoritative",
+        "type http 404",
+        "optional type metadata",
     ):
-        assert text in tool.description
+        assert text in contract
     properties = tool.inputSchema["properties"]
     assert properties["projects"]["anyOf"]
     assert properties["staff"]["type"] == "array"

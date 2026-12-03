@@ -59,7 +59,7 @@ def test_cache_migrates_schema_created_by_prerelease(tmp_path):
             "completed_at",
             "is_draft",
         } <= work_item_columns
-        assert {"scan_watermark", "generation", "full_synced_at"}.issubset(
+        assert {"scan_watermark", "generation", "full_synced_at", "last_synced_at"}.issubset(
             column[1] for column in connection.execute("PRAGMA table_info(sync_state)")
         )
 
@@ -721,7 +721,7 @@ def test_full_sync_continuation_retains_mode_and_generation_after_24_hours(tmp_p
 
 def test_sync_renews_lease_with_current_clock(tmp_path):
     cache = WorkItemCache(tmp_path / "cache.sqlite3")
-    times = iter([150.0])
+    times = iter([150.0, 160.0])
     pages = {
         None: {"results": [item("one", "2026-07-31T10:00:00Z")], "next_cursor": "next", "next_page_results": True},
         "next": {"results": [], "next_page_results": False},

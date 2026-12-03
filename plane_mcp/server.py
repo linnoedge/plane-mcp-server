@@ -7,7 +7,7 @@ import os
 from fastmcp import FastMCP
 from mcp.types import Icon
 
-from plane_mcp.discovery import CompactToolSchemas
+from plane_mcp.discovery import CompactToolSchemas, ToolPolicy
 from plane_mcp.instructions import SERVER_INSTRUCTIONS
 from plane_mcp.middleware import PlaneLoggingMiddleware
 from plane_mcp.tools import register_tools
@@ -17,6 +17,7 @@ def _configure_mcp(mcp: FastMCP) -> FastMCP:
     """Share listing/logging policy across transports without loading auth backends."""
     mcp.add_middleware(PlaneLoggingMiddleware(include_payloads=os.getenv("LOG_PAYLOADS", "false").lower() == "true"))
     register_tools(mcp)
+    mcp.add_transform(ToolPolicy(os.getenv("PLANE_MCP_READ_ONLY", "false").lower() == "true"))
     if os.getenv("PLANE_MCP_COMPACT_SCHEMAS", "true").lower() == "true":
         mcp.add_transform(CompactToolSchemas())
     return mcp

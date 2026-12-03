@@ -76,11 +76,12 @@ def sync_work_items(
     owner: str,
     now: float,
     max_pages: int = 1000,
-    clock: Any = time.time,
+    clock: Any = None,
     lease_seconds: float = LEASE_SECONDS,
     heartbeat_interval: float | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
+    clock = clock or time.time
     if not cache.acquire_lease(server, workspace, project_id, owner, now, lease_seconds):
         return {
             "status": "busy",
@@ -177,6 +178,7 @@ def sync_work_items(
                 None,
                 None,
                 now if full_sync else state["full_synced_at"] if state else now,
+                last_synced_at=clock(),
             )
         else:
             cache.set_sync_state(
@@ -309,6 +311,8 @@ class WorkItemCache:
                 connection.execute("ALTER TABLE sync_state ADD COLUMN scan_watermark TEXT")
             if "generation" not in sync_state_columns:
                 connection.execute("ALTER TABLE sync_state ADD COLUMN generation TEXT")
+            if "last_synced_at" not in sync_state_columns:
+                connection.execute("ALTER TABLE sync_state ADD COLUMN last_synced_at REAL NOT NULL DEFAULT 0")
             if "full_synced_at" not in sync_state_columns:
                 connection.execute("ALTER TABLE sync_state ADD COLUMN full_synced_at REAL NOT NULL DEFAULT 0")
             if schema_version >= CACHE_SCHEMA_VERSION:
@@ -453,6 +457,33 @@ class WorkItemCache:
                 (server, workspace, project_id),
             ).fetchone()
 
+    def invalidate_freshness(self, server: str, workspace: str, project_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE sync_state SET last_synced_at=0 WHERE server=? AND workspace=? AND project_id=?",
+                (server, workspace, project_id),
+            )
+
+    def fresh_sync(self, server: str, workspace: str, project_id: str, now: float) -> dict[str, Any] | None:
+        window = float(os.getenv("PLANE_MCP_CACHE_FRESH_SECONDS", "60"))
+        state = self.sync_state(server, workspace, project_id)
+        if window <= 0 or not state or not state["initialized"] or state["cursor"]:
+            return None
+        age = now - state["last_synced_at"]
+        if (
+            state["last_synced_at"] <= 0
+            or not 0 <= age < window
+            or now - state["full_synced_at"] >= FULL_SYNC_INTERVAL_SECONDS
+        ):
+            return None
+        return {
+            "status": "fresh",
+            "age_seconds": age,
+            "pages_fetched": 0,
+            "items_upserted": 0,
+            "watermark": state["watermark"],
+        }
+
     def set_sync_state(
         self,
         server: str,
@@ -464,18 +495,22 @@ class WorkItemCache:
         scan_watermark: str | None = None,
         generation: str | None = None,
         full_synced_at: float = 0,
+        last_synced_at: float = 0,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO sync_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sync_state
+                    (server, workspace, project_id, initialized, cursor, watermark, scan_watermark,
+                     generation, full_synced_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(server, workspace, project_id) DO UPDATE SET
                     initialized=excluded.initialized,
                     cursor=excluded.cursor,
                     watermark=excluded.watermark,
                     scan_watermark=excluded.scan_watermark,
                     generation=excluded.generation,
-                    full_synced_at=excluded.full_synced_at
+                    full_synced_at=excluded.full_synced_at,
+                    last_synced_at=excluded.last_synced_at
                 """,
                 (
                     server,
@@ -487,6 +522,7 @@ class WorkItemCache:
                     _normalize_timestamp(scan_watermark),
                     generation,
                     full_synced_at,
+                    last_synced_at,
                 ),
             )
 

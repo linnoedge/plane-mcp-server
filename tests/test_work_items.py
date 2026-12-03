@@ -174,6 +174,9 @@ def test_filter_work_items_forwards_comprehensive_filters_and_uses_complete_proj
             return {"results": [], "next_page_results": False}
 
     class Cache:
+        def fresh_sync(self, *args):
+            return None
+
         def filter_items(self, **kwargs):
             captured["filters"] = kwargs
             return {"results": [{"id": "issue-1"}], "total_count": 7}
@@ -353,6 +356,9 @@ def test_filter_work_items_returns_sync_and_generic_filter_note(monkeypatch):
     sync = {"status": "partial", "pages_fetched": 2, "items_upserted": 4, "watermark": "2026-07-31T00:00:00Z"}
 
     class Cache:
+        def fresh_sync(self, *args):
+            return None
+
         def filter_items(self, **kwargs):
             return {"results": [{"id": "issue-1"}], "total_count": 3}
 
@@ -381,6 +387,9 @@ def test_filter_work_items_normalizes_explicit_null_relation_match(monkeypatch):
     captured = {}
 
     class Cache:
+        def fresh_sync(self, *args):
+            return None
+
         def filter_items(self, **kwargs):
             captured.update(kwargs)
             return {"results": [], "total_count": 0}
@@ -404,6 +413,9 @@ def test_filter_work_items_retains_singular_filter_behavior(monkeypatch):
     captured = {}
 
     class Cache:
+        def fresh_sync(self, *args):
+            return None
+
         def filter_items(self, **kwargs):
             captured.update(kwargs)
             return {"results": [], "total_count": 0}
@@ -451,3 +463,101 @@ def test_list_work_items_remains_backward_compatible(monkeypatch):
         "cursor": "cursor-2",
         "fields": work_items_module._DEFAULT_WORK_ITEM_FIELDS,
     }
+
+
+@pytest.mark.parametrize("mode", ["fresh", "stale", "refresh", "disabled", "partial", "daily"])
+def test_freshness_mcp_call_and_discovery(monkeypatch, tmp_path, mode):
+    from fastmcp import Client
+
+    from plane_mcp.work_item_cache import WorkItemCache
+
+    monkeypatch.setenv("PLANE_MCP_CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("PLANE_BASE_URL", "http://offline")
+    monkeypatch.setenv("PLANE_MCP_CACHE_FRESH_SECONDS", "0" if mode == "disabled" else "60")
+    monkeypatch.setattr(work_items_module, "get_plane_cache_scope", lambda: "scope")
+    monkeypatch.setattr(work_items_module.time, "time", lambda: 100000)
+    calls = []
+
+    def fetch(path, params):
+        calls.append(params)
+        return {"results": [], "next_page_results": False}
+
+    monkeypatch.setattr(
+        work_items_module,
+        "get_plane_client_context",
+        lambda: (SimpleNamespace(work_items=SimpleNamespace(_get=fetch)), "ws"),
+    )
+    cache = WorkItemCache()
+    cache.set_sync_state(
+        "http://offline",
+        "ws:scope",
+        "p",
+        True,
+        "pending" if mode == "partial" else None,
+        None,
+        full_synced_at=1 if mode == "daily" else 99990,
+        last_synced_at=99900 if mode == "stale" else 99990,
+    )
+    mcp = FastMCP("fresh-test")
+    register_work_item_tools(mcp)
+
+    async def run():
+        async with Client(mcp) as client:
+            tool = next(t for t in await client.list_tools() if t.name == "filter_work_items")
+            assert "refresh" in tool.description and "fresh" in tool.description
+            schema = tool.inputSchema["properties"]["refresh"]
+            assert schema["type"] == "boolean" and schema["default"] is False
+            return await client.call_tool("filter_work_items", {"project_id": "p", "refresh": mode == "refresh"})
+
+    result = asyncio.run(run()).data
+    assert result["sync"]["status"] == ("fresh" if mode == "fresh" else "synced")
+    assert len(calls) == (0 if mode == "fresh" else 1)
+    assert cache.sync_state("http://offline", "ws:scope", "p")["last_synced_at"] == (
+        99990 if mode == "fresh" else 100000
+    )
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_successful_write_invalidates_freshness(monkeypatch, tmp_path, fails):
+    from plane_mcp.work_item_cache import WorkItemCache
+
+    monkeypatch.setenv("PLANE_MCP_CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("PLANE_BASE_URL", "http://offline")
+    monkeypatch.setattr(work_items_module, "get_plane_cache_scope", lambda: "scope")
+    cache = WorkItemCache()
+    cache.set_sync_state("http://offline", "ws:scope", "p", True, None, None, last_synced_at=100)
+    monkeypatch.setattr(
+        work_items_module,
+        "get_plane_client_context",
+        lambda: (SimpleNamespace(work_items=SimpleNamespace(delete=lambda **kw: None)), "ws"),
+    )
+    if fails:
+        monkeypatch.setattr(WorkItemCache, "invalidate_freshness", lambda *a: (_ for _ in ()).throw(RuntimeError()))
+    registry = ToolRegistry()
+    register_work_item_tools(registry)
+    registry.tools["delete_work_item"]("p", "i")
+    assert cache.sync_state("http://offline", "ws:scope", "p")["last_synced_at"] == (100 if fails else 0)
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("create_work_item", {"name": "New"}),
+        ("update_work_item", {"work_item_id": "i", "name": "Changed"}),
+        ("delete_work_item", {"work_item_id": "i"}),
+        ("manage_work_item_assignee", {"work_item_id": "i", "add_user_id": "u"}),
+        ("manage_work_item_label", {"work_item_id": "i", "add_label_id": "l"}),
+    ],
+)
+def test_all_work_item_writes_invalidate(monkeypatch, name, args):
+    calls = []
+    writes = SimpleNamespace(create=lambda **kw: {}, update=lambda **kw: {}, delete=lambda **kw: None)
+    monkeypatch.setattr(
+        work_items_module, "get_plane_client_context", lambda: (SimpleNamespace(work_items=writes), "ws")
+    )
+    monkeypatch.setattr(work_items_module, "_work_item_detail_payload", lambda *a: {})
+    monkeypatch.setattr(work_items_module, "_invalidate_project_cache", lambda *a: calls.append(a))
+    registry = ToolRegistry()
+    register_work_item_tools(registry)
+    registry.tools[name](project_id="p", **args)
+    assert calls == [("ws", "p")]

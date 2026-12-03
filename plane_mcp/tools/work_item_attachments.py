@@ -1,9 +1,7 @@
 """Work item attachment tools for Plane MCP Server."""
 
-import ipaddress
 import mimetypes
 import os
-import socket
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,6 +10,7 @@ from fastmcp import FastMCP
 from fastmcp.utilities.types import Image
 from plane.errors.errors import HttpError
 
+from plane_mcp.attachments import fetch_validated_get
 from plane_mcp.client import get_plane_client_context
 
 # ── Limits ────────────────────────────────────────────────────────────────────
@@ -38,39 +37,6 @@ _READABLE_TEXT_TYPES: frozenset[str] = frozenset(
         "application/x-yaml",
     }
 )
-
-# ── Private / reserved network ranges (SSRF guard) ───────────────────────────
-_PRIVATE_NETWORKS = [
-    ipaddress.ip_network("127.0.0.0/8"),  # loopback
-    ipaddress.ip_network("10.0.0.0/8"),  # RFC 1918
-    ipaddress.ip_network("172.16.0.0/12"),  # RFC 1918
-    ipaddress.ip_network("192.168.0.0/16"),  # RFC 1918
-    ipaddress.ip_network("169.254.0.0/16"),  # link-local / AWS metadata
-    ipaddress.ip_network("::1/128"),  # IPv6 loopback
-    ipaddress.ip_network("fc00::/7"),  # IPv6 unique-local
-    ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
-]
-
-
-def _assert_public_url(url: str) -> None:
-    """Raise ValueError if the URL resolves to a private/reserved IP address."""
-    parsed = urlparse(url)
-    hostname = parsed.hostname
-    if not hostname:
-        raise ValueError(f"Invalid URL (no hostname): {url!r}")
-
-    try:
-        resolved_ip = socket.getaddrinfo(hostname, None)[0][4][0]
-    except socket.gaierror as exc:
-        raise ValueError(f"Could not resolve hostname {hostname!r}: {exc}") from exc
-
-    addr = ipaddress.ip_address(resolved_ip)
-    if any(addr in net for net in _PRIVATE_NETWORKS):
-        raise ValueError(
-            f"URL {url!r} resolves to a private/reserved address ({resolved_ip}) "
-            "and cannot be fetched for security reasons."
-        )
-
 
 def _attachment_to_dict(attachment: Any, workspace_slug: str) -> dict[str, Any]:
     data = attachment.model_dump()
@@ -181,8 +147,8 @@ def register_work_item_attachment_tools(mcp: FastMCP) -> None:
 
         The MCP server downloads the file server-side and uploads it to Plane
         via the standard three-step presigned S3 flow. The source URL must be
-        publicly accessible without authentication and must not resolve to a
-        private/internal network address.
+        publicly accessible (HTTP(S), no auth, max 5 MiB, at most 5 redirects);
+        private/internal addresses are rejected.
 
         Args:
             project_id: UUID of the project
@@ -194,29 +160,9 @@ def register_work_item_attachment_tools(mcp: FastMCP) -> None:
         Returns:
             Created attachment metadata: id, name, size, content_type.
         """
-        _assert_public_url(url)
-
-        try:
-            resp = _requests.get(url, timeout=_HTTP_TIMEOUT)
-            resp.raise_for_status()
-        except _requests.RequestException as e:
-            raise ValueError(f"Failed to fetch file from {url!r}: {e}") from e
-
-        content_length = resp.headers.get("Content-Length")
-        if content_length and int(content_length) > _UPLOAD_SIZE_LIMIT:
-            raise ValueError(
-                f"File at {url!r} is too large "
-                f"({int(content_length) // 1024 // 1024} MB). "
-                f"Maximum allowed size is {_UPLOAD_SIZE_LIMIT // 1024 // 1024} MB."
-            )
-
+        resp = fetch_validated_get(url, max_bytes=_UPLOAD_SIZE_LIMIT)
+        resp.raise_for_status()
         file_bytes = resp.content
-        if len(file_bytes) > _UPLOAD_SIZE_LIMIT:
-            raise ValueError(
-                f"File at {url!r} is too large "
-                f"({len(file_bytes) // 1024 // 1024} MB). "
-                f"Maximum allowed size is {_UPLOAD_SIZE_LIMIT // 1024 // 1024} MB."
-            )
 
         if name:
             filename = name

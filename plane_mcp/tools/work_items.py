@@ -283,6 +283,15 @@ def _count_items(items: list[dict[str, Any]], group_by: str | None, sub_group_by
     }
 
 
+def _invalidate_project_cache(workspace_slug: str, project_id: str) -> None:
+    """Cache failures must never turn a successful upstream write into an error."""
+    try:
+        server = os.getenv("PLANE_INTERNAL_BASE_URL") or os.getenv("PLANE_BASE_URL", "https://api.plane.so")
+        WorkItemCache().invalidate_freshness(server, f"{workspace_slug}:{get_plane_cache_scope()}", project_id)
+    except Exception:
+        pass
+
+
 def register_work_item_tools(mcp: FastMCP) -> None:
     """Register all work item-related tools with the MCP server."""
 
@@ -298,47 +307,23 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         external_source: str | None = None,
     ) -> dict[str, Any]:
         """
-        List/enumerate work items and page through results.
-
-        Use this when you need a project-scoped list, exact external_id lookup,
-        details like description_html, or manual paging. On Plane self-host,
-        server-side structured filters are not reliable/exposed here; do not use
-        PQL or filters. For priority/state/assignee/label filtering, prefer
-        filter_work_items, which uses a shared incremental cache.
-
-        Prefer project_id. Omitting it tries a workspace-wide endpoint that is not
-        present in public CE v1.3.1/v1.4.2 and may return 404; no automatic cross-project
-        scan is performed. Where supported, project in the default fields allows
-        follow-up detail/update calls. The default per_page is 50 (including JSON
-        null), and the default sparse fields are id,name,sequence_id,
-        priority,project,state,assignees,labels,type_id,parent,created_at,updated_at,
-        start_date,target_date,completed_at. Pass fields explicitly as null or an
-        empty string to opt into the server's full payload; otherwise fields are
-        sent server-side. per_page must be 1-100. Filtering is not performed here;
-        use filter_work_items for cache-backed client-side filtering.
+        Enumerate a native Plane page; use filter_work_items for client-side filters
+        (self-host PQL/structured filtering is unreliable). No cross-project scan.
+        Returns results,total_count,count,next_cursor,prev_cursor and page flags.
+        Follow next_cursor with unchanged page size/order. CE v1.3.1/v1.4.2 may
+        return 404 without project_id. Use retrieve_work_item for one full record.
 
         Args:
-            project_id: UUID of the project; supply it on CE. Omit only if your
-                edition supports a workspace-wide work-item collection.
-            order_by: Sort field; prefix `-` for descending. Common values:
-                created_at, -created_at, updated_at, -updated_at, sequence_id,
-                -sequence_id, priority, name.
-            per_page: Page size, 1-100; defaults to 50, and null is normalized to 50.
-            fields: Omitted uses the documented sparse default. Explicit null or empty
-                opts into the full server payload; this is an intentional compatibility
-                escape hatch.
-            cursor: Pagination cursor from previous response.next_cursor.
-            expand: Comma-separated relations to expand. Common values:
-                assignees,state,labels,parent. Expanded relations may be objects;
-                without expand they are usually UUIDs.
-            fields: Sparse fieldset. Common safe fields: id,name,sequence_id,
-                priority,state,project,assignees,labels,type_id,description_html,
-                start_date,target_date,created_at,updated_at,parent,is_draft.
-                Use project, not project_id. Use description_html, not description.
-                Omitted/misnamed fields return null because they were not requested.
-            external_id: Exact external system id lookup/filter.
-            external_source: Exact external system source lookup/filter. Use with
-                external_id when possible.
+            project_id: Project UUID; omit only where workspace listing is supported.
+            order_by: Upstream sort field; '-' means descending.
+            per_page: Page size 1-100; defaults to 50, including null.
+            cursor: Native next_cursor from previous page.
+            expand: Comma-separated relations in fields (assignees,state,labels,parent); expanded values may be objects
+                instead of UUIDs.
+            fields: Server-side sparse fieldset by default; null/empty requests full payload. Use project, not
+                project_id; description_html, not description. Omitted/misnamed fields may be null.
+            external_id: Exact server-side external ID lookup.
+            external_source: Exact server-side source filter; combine with external_id.
         Returns:
             results: Current page of work items.
             total_count: Total matching count reported by Plane, not page-bounded.
@@ -422,32 +407,42 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
         per_page: Annotated[int, Field(ge=1, le=100)] = 50,
         max_pages: Annotated[int, Field(ge=1, le=100)] = 10,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         """
-        Filter work items through a shared incremental SQLite cache.
-
-        The cache is shared by MCP processes on the same filesystem and isolated by
-        server, workspace, credential, and project. It syncs Plane pages ordered by
-        updated_at, resumes bounded initial scans, and reconciles deletions daily.
+        Filter client-side cached records; self-host server filters are unreliable.
+        Cache isolation: server/workspace/credential/project; shared on one filesystem.
+        Sync scans -updated_at, at most max_pages*per_page; filters do not narrow it.
+        synced=completed; partial=resume saved cursor next call; busy=another sync owns
+        lease. Partial/busy counts may be incomplete. Daily full scans reconcile deletions.
+        fresh=initialized, no cursor, completed sync younger than
+        PLANE_MCP_CACHE_FRESH_SECONDS (60; 0 disables), full sync not due:
+        age_seconds, pages_fetched=0, items_upserted=0, watermark. refresh=True bypasses;
+        successful MCP writes invalidate freshness. External edits can lag this window.
+        Timestamp bounds: ISO 8601 with Z/offset, normalized UTC; dates: YYYY-MM-DD;
+        all inclusive. Overdue: due before today UTC, excluding completed/cancelled.
+        Returns results,count,total_count,sync,filter_note; lightweight records.
+        Use retrieve_work_item for full details, list_work_items for native pagination.
 
         Args:
-            project_id: UUID of the project to scan. Required to avoid workspace-wide scans.
-            priority: Exact priority: urgent, high, medium, low, none.
+            refresh: Bypass freshness; default false.
+            project_id: Required project UUID; no workspace scan.
+            priority: Exact priority.
             state_id: Exact state UUID.
-            state_group: State group: backlog, unstarted, started, completed, cancelled.
-            assignee_id: User UUID that must be assigned to the item.
-            label_id: Label UUID that must be attached to the item.
+            state_group: Exact state group.
+            assignee_id: Required assignee UUID.
+            label_id: Required label UUID.
             query: Case-insensitive name text or exact sequence ID.
             priorities: Priorities matched with OR.
             state_ids: State UUIDs matched with OR.
             state_groups: State groups matched with OR.
             assignee_ids: Assignee UUIDs matched using relation_match.
             label_ids: Label UUIDs matched using relation_match.
-            relation_match: Use any or all for multi-value relation filters.
+            relation_match: any (default, including null) or all per relation list; lists allow at most 100 values.
             type_id: Exact work item type UUID.
             parent_id: Exact parent work item UUID.
             cycle_id: Exact cycle UUID.
-            module_id: Module UUID that must be attached to the item.
+            module_id: Required module UUID.
             created_by: Exact creator UUID.
             created_at_from: Inclusive minimum creation timestamp.
             created_at_to: Inclusive maximum creation timestamp.
@@ -462,17 +457,16 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             sequence_id_from: Inclusive minimum sequence ID.
             sequence_id_to: Inclusive maximum sequence ID.
             is_draft: Match draft status.
-            has_assignee: Match whether any assignee is present.
-            has_label: Match whether any label is present.
-            has_parent: Match whether a parent is present.
+            has_assignee: Assignee presence.
+            has_label: Label presence.
+            has_parent: Parent presence.
             overdue: Match whether the target date is overdue.
-            sort_by: Cached field used to sort results.
+            sort_by: Cached sort field; default updated_at, with stable ID tie-breaking.
             sort_direction: Sort direction, asc or desc.
             offset: Number of matching cached records to skip.
-            limit: Maximum matching results to return.
+            limit: Returned rows, 1-100, default 25; total_count counts all cached matches before offset/limit.
             per_page: Items fetched per sync page, 1-100. Defaults to 50.
-            max_pages: Maximum pages synchronized in this call. Incomplete initial
-                synchronization resumes on the next call.
+            max_pages: Sync page budget, default 10; pending cursor resumes next call.
 
         Returns:
             results: Matching lightweight cached work items.
@@ -513,16 +507,18 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             )
             return _work_item_list_payload(response)
 
-        sync_result = sync_work_items(
-            cache=cache,
-            server=server,
-            workspace=cache_workspace,
-            project_id=project_id,
-            fetch_page=fetch_page,
-            owner=str(uuid.uuid4()),
-            now=time.time(),
-            max_pages=max_pages,
-        )
+        sync_result = None if refresh else cache.fresh_sync(server, cache_workspace, project_id, time.time())
+        if sync_result is None:
+            sync_result = sync_work_items(
+                cache=cache,
+                server=server,
+                workspace=cache_workspace,
+                project_id=project_id,
+                fetch_page=fetch_page,
+                owner=str(uuid.uuid4()),
+                now=time.time(),
+                max_pages=max_pages,
+            )
         filtered = cache.filter_items(
             server=server,
             workspace=cache_workspace,
@@ -590,6 +586,10 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         full scan and are bounded by max_pages. Plane self-host has no safe workspace
         count endpoint, so project_id is required for actual counting.
 
+        Success returns grouped_by,sub_grouped_by,total_count,grouped_counts; group keys
+        are UUIDs, scalar strings, ISO dates or "None" for unset; nested grouping uses
+        sub_grouped_counts.
+
         Args:
             group_by: Dimension to group counts by. Supported values:
                 state_id, state__group, priority, project_id, type_id,
@@ -598,17 +598,12 @@ def register_work_item_tools(mcp: FastMCP) -> None:
                 created_by, target_date, start_date.
             sub_group_by: Second dimension for nested grouping (requires group_by);
                 validation fails before any network request when group_by is absent.
-            max_pages: Grouped counts scan project pages client-side at 100 items/page;
-                defaults to 20 and must be 1-100. There is no continuation token for
-                partial aggregates: hitting the bound, repeated/missing cursor,
-                duplicate/missing work-item IDs, empty continuing pages, or inconsistent
-                total_count returns grouped_count_incomplete with count_incomplete,
-                reason, pages_scanned, total_scanned, total_available and a hint;
-                no partial grouped_counts are returned. For a scan-bound failure,
-                retry the entire scan with a larger max_pages. For inconsistent
-                pages, retry after source changes settle. Offset pagination is not
-                snapshot-isolated; unchanged totals cannot detect all concurrent edits.
-                max_pages is ignored for ungrouped counts; no automatic retries.
+            max_pages: Client-side grouped scan budget, 1-100, default 20, at 100 items/page; ignored ungrouped.
+                Bound exhaustion, repeated/missing cursors, duplicate/missing IDs, empty continuing pages or
+                inconsistent totals return grouped_count_incomplete:
+                count_incomplete,reason,pages_scanned,total_scanned,total_available,hint, no partial counts.
+                No continuation; retry entire scan with larger budget or after edits settle. Offset scans are not
+                snapshot-isolated; no automatic retries.
 
         Returns:
             grouped_by: The group_by field used (null if none).
@@ -728,30 +723,31 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         type: str | None = None,
     ) -> WorkItem:
         """
-        Create a new work item.
+        Create and return a WorkItem; successful writes invalidate filter_work_items freshness.
+        Cache invalidation errors are ignored. Invalid priority is omitted. Use manage_work_item_*
+        to change individual relations; assignees/labels here replace full lists.
 
         Args:
-            project_id: UUID of the project
-            name: Work item name (required)
-            assignees: List of user IDs to assign to the work item
-            labels: List of label IDs to attach to the work item
-            type_id: UUID of the work item type
-            point: Story point value
-            description_html: HTML description of the work item
-            description_stripped: Plain text description. Convenience only — it is
-                wrapped into HTML and stored as description_html (Plane derives
-                description_stripped server-side). Ignored if description_html is set.
+            project_id: Project UUID
+            name: Required name
+            assignees: Assignee UUIDs
+            labels: Label UUIDs
+            type_id: Type UUID
+            point: Story points
+            description_html: HTML description
+            description_stripped: Plain text wrapped as HTML; ignored when description_html is set. Plane derives
+                stripped text.
             priority: Priority level (urgent, high, medium, low, none)
-            start_date: Start date (ISO 8601 format)
-            target_date: Target/end date (ISO 8601 format)
-            sort_order: Sort order value
-            is_draft: Whether the work item is a draft
-            external_source: External system source name
-            external_id: External system identifier
-            parent: UUID of the parent work item
-            state: UUID of the state
-            estimate_point: Estimate point value
-            type: Work item type identifier
+            start_date: Start date, YYYY-MM-DD
+            target_date: Due date, YYYY-MM-DD
+            sort_order: Sort order
+            is_draft: Draft flag
+            external_source: External source
+            external_id: External ID
+            parent: Parent UUID
+            state: State UUID
+            estimate_point: Estimate points
+            type: Type identifier
 
         Returns:
             Created WorkItem object
@@ -782,7 +778,9 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             type=type,
         )
 
-        return client.work_items.create(workspace_slug=workspace_slug, project_id=project_id, data=data)
+        result = client.work_items.create(workspace_slug=workspace_slug, project_id=project_id, data=data)
+        _invalidate_project_cache(workspace_slug, project_id)
+        return result
 
     @mcp.tool()
     def retrieve_work_item(
@@ -902,31 +900,32 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         type: str | None = None,
     ) -> WorkItem:
         """
-        Update a work item by ID.
+        Update and return a WorkItem by ID; successful writes invalidate filter_work_items freshness.
+        Cache invalidation errors are ignored. Invalid priority is omitted. Use manage_work_item_*
+        to change individual relations; assignees/labels here replace full lists.
 
         Args:
-            project_id: UUID of the project
-            work_item_id: UUID of the work item
+            project_id: Project UUID
+            work_item_id: Work-item UUID
             name: Work item name
-            assignees: List of user IDs to assign to the work item
-            labels: List of label IDs to attach to the work item
-            type_id: UUID of the work item type
-            point: Story point value
-            description_html: HTML description of the work item
-            description_stripped: Plain text description. Convenience only — it is
-                wrapped into HTML and stored as description_html (Plane derives
-                description_stripped server-side). Ignored if description_html is set.
+            assignees: Assignee UUIDs
+            labels: Label UUIDs
+            type_id: Type UUID
+            point: Story points
+            description_html: HTML description
+            description_stripped: Plain text wrapped as HTML; ignored when description_html is set. Plane derives
+                stripped text.
             priority: Priority level (urgent, high, medium, low, none)
-            start_date: Start date (ISO 8601 format)
-            target_date: Target/end date (ISO 8601 format)
-            sort_order: Sort order value
-            is_draft: Whether the work item is a draft
-            external_source: External system source name
-            external_id: External system identifier
-            parent: UUID of the parent work item
-            state: UUID of the state
-            estimate_point: Estimate point value
-            type: Work item type identifier
+            start_date: Start date, YYYY-MM-DD
+            target_date: Due date, YYYY-MM-DD
+            sort_order: Sort order
+            is_draft: Draft flag
+            external_source: External source
+            external_id: External ID
+            parent: Parent UUID
+            state: State UUID
+            estimate_point: Estimate points
+            type: Type identifier
 
         Returns:
             Updated WorkItem object
@@ -957,16 +956,20 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             type=type,
         )
 
-        return client.work_items.update(
+        result = client.work_items.update(
             workspace_slug=workspace_slug,
             project_id=project_id,
             work_item_id=work_item_id,
             data=data,
         )
+        _invalidate_project_cache(workspace_slug, project_id)
+        return result
 
     @mcp.tool()
     def delete_work_item(project_id: str, work_item_id: str) -> None:
         """
+        Successful writes invalidate filter_work_items project freshness (cache errors are ignored).
+
         Delete a work item by ID.
 
         Args:
@@ -975,6 +978,7 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         """
         client, workspace_slug = get_plane_client_context()
         client.work_items.delete(workspace_slug=workspace_slug, project_id=project_id, work_item_id=work_item_id)
+        _invalidate_project_cache(workspace_slug, project_id)
 
     @mcp.tool()
     def manage_work_item_assignee(
@@ -984,6 +988,8 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         remove_user_id: str | None = None,
     ) -> WorkItem:
         """
+        Successful writes invalidate filter_work_items project freshness (cache errors are ignored).
+
         Add or remove a single assignee on a work item without replacing the full list.
 
         Provide add_user_id, remove_user_id, or both. If both are given the
@@ -1006,12 +1012,14 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             ids = [uid for uid in ids if uid != remove_user_id]
         if add_user_id and add_user_id not in ids:
             ids.append(add_user_id)
-        return client.work_items.update(
+        result = client.work_items.update(
             workspace_slug=workspace_slug,
             project_id=project_id,
             work_item_id=work_item_id,
             data=UpdateWorkItem(assignees=ids),
         )
+        _invalidate_project_cache(workspace_slug, project_id)
+        return result
 
     @mcp.tool()
     def manage_work_item_label(
@@ -1021,6 +1029,8 @@ def register_work_item_tools(mcp: FastMCP) -> None:
         remove_label_id: str | None = None,
     ) -> WorkItem:
         """
+        Successful writes invalidate filter_work_items project freshness (cache errors are ignored).
+
         Add or remove a single label on a work item without replacing the full list.
 
         Provide add_label_id, remove_label_id, or both. If both are given the
@@ -1043,12 +1053,14 @@ def register_work_item_tools(mcp: FastMCP) -> None:
             ids = [lid for lid in ids if lid != remove_label_id]
         if add_label_id and add_label_id not in ids:
             ids.append(add_label_id)
-        return client.work_items.update(
+        result = client.work_items.update(
             workspace_slug=workspace_slug,
             project_id=project_id,
             work_item_id=work_item_id,
             data=UpdateWorkItem(labels=ids),
         )
+        _invalidate_project_cache(workspace_slug, project_id)
+        return result
 
     @mcp.tool()
     def search_work_items(
